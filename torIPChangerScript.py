@@ -64,7 +64,7 @@ except Exception as e:  # stem/requests missing -> still allow --install/--docto
     _DEPS_OK = False
     _DEPS_ERROR = str(e)
 
-SCRIPT_VERSION = "2.0.0"
+SCRIPT_VERSION = "2.2.0"
 SCRIPT_DIR = Path(__file__).resolve().parent
 REQUIREMENTS_FILE = SCRIPT_DIR / "requirements.txt"
 FALLBACK_PY_DEPS = ["requests[socks]", "stem", "PySocks"]
@@ -73,8 +73,12 @@ DEFAULT_SOCKS_PORT = 9050
 DEFAULT_CONTROL_PORT = 9051
 DEFAULT_IP_TIMEOUT = 15
 DEFAULT_PORT_WAIT = 30
-NEWNYM_WAIT = 5  # Tor rate-limits NEWNYM (~10s); 5s balances speed vs circuit rebuild
+NEWNYM_WAIT = 5  # circuit rebuild pause after each signal
+NEWNYM_MIN_INTERVAL = 10  # Tor ignores NEWNYM faster than ~10s; enforced between signals
 MAX_CONSECUTIVE_FAILURES = 5
+DEFAULT_UNIQUE_PREFIX = 32  # exact-IP must differ; use 24/16 for "very different" exits
+DEFAULT_UNIQUE_RETRIES = 2
+RECENT_SUBNET_MEMORY = 5  # continuous mode avoids subnets seen in last N rotations
 MAX_ZIP_BYTES = 100 * 1024 * 1024  # 100 MB sanity cap for --tor-download-url bundles
 
 EXIT_OK = 0
@@ -82,6 +86,45 @@ EXIT_ERR = 1
 EXIT_USAGE = 2
 
 _should_stop = False  # set by SIGTERM/SIGINT handler for continuous mode
+_last_newnym_ts = 0.0  # pacing guard: Tor drops NEWNYM sent faster than ~10s apart
+
+# ---------------------------------------------------------------------------
+# Minimalist color: muted status tags only, never the message body.
+# Auto-disabled when piped (non-TTY), on dumb terminals, with NO_COLOR set,
+# or via --no-color. Keeps logs clean while looking good interactively.
+# ---------------------------------------------------------------------------
+import builtins as _builtins
+
+_USE_COLOR = (
+    sys.stdout.isatty()
+    and os.environ.get("NO_COLOR") is None
+    and os.environ.get("TERM") != "dumb"
+    and "--no-color" not in sys.argv
+)
+
+_TAG_COLORS = {"[+]": "32", "[-]": "31", "[!]": "33", "[*]": "2"}  # green/red/yellow/dim
+
+
+def _paint_first_arg(arg):
+    if not _USE_COLOR or not isinstance(arg, str) or not arg:
+        return arg
+    for tag, code in _TAG_COLORS.items():
+        if arg.startswith(tag):
+            return "\033[%sm%s\033[0m%s" % (code, tag, arg[len(tag):])
+    if arg.startswith("Tor IP Changer Script"):
+        return "\033[1m%s\033[0m" % arg  # bold title only
+    if arg[:8] == "=" * 8 or arg.startswith("---"):
+        return "\033[2m%s\033[0m" % arg  # dim rules/cycle headers
+    return arg
+
+
+_print_orig = _builtins.print
+
+
+def print(*args, **kwargs):  # noqa: A001 — intentional local shadow, this module only
+    if args:
+        args = (_paint_first_arg(args[0]),) + tuple(args[1:])
+    _print_orig(*args, **kwargs)
 
 
 def _handle_stop_signal(signum, frame):
@@ -406,7 +449,17 @@ def connect_to_tor(control_port: int = DEFAULT_CONTROL_PORT,
     return None
 
 
+def newnym_wait_remaining(now: Optional[float] = None) -> float:
+    """Seconds to wait before the next NEWNYM is honored (0 = go ahead). Pure/testable."""
+    try:
+        t = float(now) if now is not None else time.time()
+        return max(0.0, NEWNYM_MIN_INTERVAL - (t - float(_last_newnym_ts)))
+    except Exception:
+        return 0.0
+
+
 def renew_identity(controller, wait: int = NEWNYM_WAIT) -> bool:
+    global _last_newnym_ts
     if controller is None:
         print("[-] No Tor controller connected.")
         return False
@@ -415,14 +468,27 @@ def renew_identity(controller, wait: int = NEWNYM_WAIT) -> bool:
     except Exception:
         wait = NEWNYM_WAIT
     try:
+        gap = newnym_wait_remaining()
+        if gap > 0:
+            # Your `-i 2` log showed repeats for exactly this reason: Tor silently
+            # drops signals sent <~10s apart, so the circuit (and IP) never changes.
+            print("[*] Tor honors NEWNYM only every ~%ds; pacing %.0fs..." % (NEWNYM_MIN_INTERVAL, gap))
+            deadline = time.time() + gap
+            while time.time() < deadline:
+                if _should_stop:
+                    print("[!] Interrupted while pacing.")
+                    return False
+                time.sleep(min(1.0, deadline - time.time()))
         print("[*] Requesting new Tor circuit...")
         controller.signal(Signal.NEWNYM)
+        _last_newnym_ts = time.time()
         time.sleep(wait)
         print("[+] New identity acquired.")
         return True
     except Exception as e:
         msg = str(e).lower()
         if "rate" in msg or "limited" in msg or "wait" in msg or "newnym" in msg:
+            _last_newnym_ts = time.time()  # back off: don't hammer a throttled Tor
             print("[-] Tor rate-limited NEWNYM (too fast). Wait ~10s between rotations: %s" % e)
         else:
             print("[-] Error renewing identity: %s" % e)
@@ -460,8 +526,33 @@ def _parse_ip_payload(text: str) -> str:
     return m.group(0) if m else ""
 
 
+def _fetch_ip_endpoint(url: str, socks_port: int, timeout: int) -> str:
+    """Fetch one IP endpoint via Tor (own session per thread). Returns IP or raises."""
+    s = requests.session()
+    proxy = "socks5h://127.0.0.1:%d" % socks_port  # socks5h = remote DNS, no leak
+    s.proxies = {"http": proxy, "https": proxy}
+    s.trust_env = False  # ignore HTTP(S)_PROXY env that would bypass Tor
+    try:
+        r = s.get(url, timeout=timeout)
+        if getattr(r, "status_code", 500) != 200:
+            raise ValueError("HTTP %s" % getattr(r, "status_code", "?"))
+        ip = _parse_ip_payload(getattr(r, "text", ""))
+        if not ip:
+            raise ValueError("unparseable response")
+        return ip
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 def get_ip(socks_port: int = DEFAULT_SOCKS_PORT, timeout: int = DEFAULT_IP_TIMEOUT) -> str:
-    """Tor exit IP via SOCKS proxy, trying multiple endpoints (no single point of failure)."""
+    """Tor exit IP via SOCKS proxy — endpoints queried IN PARALLEL, first valid IP wins.
+
+    Old sequential code waited timeout-per-endpoint (up to 4x). Parallel worst
+    case is ~1x timeout, which is what made each cycle feel 'super slow'.
+    """
     if not _DEPS_OK:
         return "Error: Python deps missing (%s)" % _DEPS_ERROR
     try:
@@ -471,27 +562,99 @@ def get_ip(socks_port: int = DEFAULT_SOCKS_PORT, timeout: int = DEFAULT_IP_TIMEO
     if not is_port_in_use(socks_port):
         return ("Error fetching IP: SOCKS port %d is CLOSED "
                 "(Tor not running — run --setup --start)" % socks_port)
+    urls = _IP_ENDPOINTS_JSON + _IP_ENDPOINTS_TEXT
+    from concurrent.futures import ThreadPoolExecutor, as_completed  # stdlib since 3.2
+    errors: List[str] = []
     try:
-        session = requests.session()
-        proxy = "socks5h://127.0.0.1:%d" % socks_port  # socks5h = remote DNS, no leak
-        session.proxies = {"http": proxy, "https": proxy}
-        session.trust_env = False  # ignore HTTP(S)_PROXY env that would bypass Tor
-        errors: List[str] = []
-        for url in _IP_ENDPOINTS_JSON + _IP_ENDPOINTS_TEXT:
-            try:
-                r = session.get(url, timeout=timeout)
-                if getattr(r, "status_code", 500) != 200:
-                    errors.append("%s: HTTP %s" % (url, getattr(r, "status_code", "?")))
-                    continue
-                ip = _parse_ip_payload(getattr(r, "text", ""))
-                if ip:
-                    return ip
-                errors.append("%s: unparseable response" % url)
-            except Exception as e:
-                errors.append("%s: %s" % (url, e))
-        return "Error fetching IP via Tor (SOCKS %d): %s" % (socks_port, "; ".join(errors[:3]))
+        with ThreadPoolExecutor(max_workers=min(4, len(urls))) as ex:
+            futs = {ex.submit(_fetch_ip_endpoint, u, socks_port, timeout): u for u in urls}
+            for fut in as_completed(futs, timeout=timeout + 5):
+                try:
+                    return fut.result()
+                except Exception as e:
+                    errors.append("%s: %s" % (futs[fut], e))
+        # All futures done, none yielded an IP (or overall deadline hit with stragglers)
+        for fut, u in futs.items():
+            if not fut.done() and len(errors) < 4:
+                errors.append("%s: timed out" % u)
+        return "Error fetching IP via Tor (SOCKS %d): %s" % (socks_port, "; ".join(errors[:3]) or "no endpoint answered")
     except Exception as e:
+        if errors:
+            return "Error fetching IP via Tor (SOCKS %d): %s" % (socks_port, "; ".join(errors[:3]))
         return "Error fetching IP: %s" % e
+
+
+def ip_subnet_key(ip: str, prefix: int) -> str:
+    """Subnet bucket for uniqueness checks: /8, /16, /24 (IPv4 octets) or /32 exact.
+
+    IPv6: compare leading groups (8→1, 16→2, 24→3 groups, 32→full). Garbage → itself.
+    """
+    ip = (ip or "").strip()
+    try:
+        prefix = int(prefix)
+    except Exception:
+        prefix = 32
+    if prefix not in (8, 16, 24, 32):
+        prefix = 32
+    if prefix == 32 or not ip or ip.startswith("Error"):
+        return ip
+    if "." in ip:  # IPv4
+        parts = ip.split(".")
+        n = {8: 1, 16: 2, 24: 3}[prefix]
+        return ".".join(parts[:n]) if len(parts) >= n else ip
+    if ":" in ip:  # IPv6
+        groups = [g for g in ip.split(":") if g]
+        n = {8: 1, 16: 2, 24: 3}[prefix]
+        return ":".join(groups[:n]) if len(groups) >= n else ip
+    return ip
+
+
+def validate_unique_flags(prefix: int, retries: int) -> Tuple[bool, str]:
+    if prefix not in (8, 16, 24, 32):
+        return False, "--unique-prefix must be one of 8, 16, 24, 32 (got %r)" % (prefix,)
+    try:
+        retries = int(retries)
+    except Exception:
+        return False, "--unique-retries must be an integer (got %r)" % (retries,)
+    if retries < 0 or retries > 10:
+        return False, "--unique-retries must be 0-10 (got %d)" % retries
+    return True, ""
+
+
+def rotate_until_unique(controller, socks_port: int, timeout: int,
+                        avoid_subnets: List[str], prefix: int,
+                        max_retries: int) -> Tuple[bool, str, bool]:
+    """Rotate (paced) until the exit's subnet is new. Returns (readable, ip, unique).
+
+    readable=False → Tor/IP broken (caller counts a failure). readable=True but
+    unique=False → Tor works, but even after max_retries the exit shares a
+    subnet with recent ones (exit bandwidth is concentrated in a few big
+    operators like 185.220.x.x — Tor picks them often, we can't force the pick).
+    """
+    if not renew_identity(controller):
+        return False, "renewal failed", False
+    ip = get_ip(socks_port, timeout=timeout)
+    if ip.startswith("Error"):
+        return False, ip, False
+    if prefix == 32:
+        want = "a different IP"
+    else:
+        want = "an exit outside /%d of recent ones" % prefix
+    if ip_subnet_key(ip, prefix) not in avoid_subnets:
+        return True, ip, True
+    for attempt in range(1, max_retries + 1):
+        print("[!] Exit %s shares /%d with a recent one — retrying for %s (%d/%d)..."
+              % (ip, prefix, want, attempt, max_retries))
+        if not renew_identity(controller):
+            return False, "renewal failed", False
+        ip = get_ip(socks_port, timeout=timeout)
+        if ip.startswith("Error"):
+            return False, ip, False
+        if ip_subnet_key(ip, prefix) not in avoid_subnets:
+            return True, ip, True
+    print("[!] Still same /%d after %d retr%s — Tor keeps picking that operator's exits"
+          " (bandwidth-weighted). Accepting %s." % (prefix, max_retries, "y" if max_retries == 1 else "ies", ip))
+    return True, ip, False
 
 
 def get_direct_ip(timeout: int = 10) -> str:
@@ -514,9 +677,12 @@ def get_direct_ip(timeout: int = 10) -> str:
 
 
 def single_ip_change(socks_port: int, control_port: int,
-                     password: Optional[str] = None, timeout: int = DEFAULT_IP_TIMEOUT) -> bool:
+                     password: Optional[str] = None, timeout: int = DEFAULT_IP_TIMEOUT,
+                     unique_prefix: int = DEFAULT_UNIQUE_PREFIX,
+                     unique_retries: int = DEFAULT_UNIQUE_RETRIES) -> bool:
     """Rotate once. Returns True on success (exit 0), False otherwise."""
-    print("[*] Single IP change mode")
+    print("[*] Single IP change mode (unique-prefix=/%d, retries=%d)"
+          % (unique_prefix, unique_retries))
     controller = None
     try:
         controller = connect_to_tor(control_port, password=password)
@@ -530,17 +696,14 @@ def single_ip_change(socks_port: int, control_port: int,
         if before.startswith("Error"):
             print("[!] Cannot read current Tor IP — aborting rotation. Run --doctor.")
             return False
-        if not renew_identity(controller):
-            print("[-] Failed to change IP")
+        avoid = [ip_subnet_key(before, unique_prefix)]
+        readable, after, unique = rotate_until_unique(
+            controller, socks_port, timeout, avoid, unique_prefix, unique_retries)
+        if not readable:
+            print("[-] Failed to change IP: %s" % after)
             return False
-        after = get_ip(socks_port, timeout=timeout)
-        print("[+] New IP: %s" % after)
-        if after.startswith("Error"):
-            print("[!] Rotation signal sent but new IP unreadable. Run --doctor.")
-            return False
-        if after == before:
-            print("[!] Note: exit IP unchanged (normal on small guard sets / fast NEWNYM).")
-            print("    Wait ~10s and retry if you need a different exit.")
+        print("[+] New IP: %s%s" % (after, "" if unique else "  (same subnet as before — see above)"))
+        print("    (Browser still on the old IP? Open a FRESH tab — refresh reuses the old connection.)")
         return True
     except KeyboardInterrupt:
         print("\n[!] Interrupted.")
@@ -559,7 +722,9 @@ def single_ip_change(socks_port: int, control_port: int,
 def continuous_ip_change(interval: int = 10, socks_port: int = DEFAULT_SOCKS_PORT,
                          control_port: int = DEFAULT_CONTROL_PORT,
                          password: Optional[str] = None,
-                         timeout: int = DEFAULT_IP_TIMEOUT) -> bool:
+                         timeout: int = DEFAULT_IP_TIMEOUT,
+                         unique_prefix: int = DEFAULT_UNIQUE_PREFIX,
+                         unique_retries: int = DEFAULT_UNIQUE_RETRIES) -> bool:
     """Rotate forever. Returns True on clean Ctrl+C stop, False on fatal error."""
     global _should_stop
     _should_stop = False
@@ -570,6 +735,7 @@ def continuous_ip_change(interval: int = 10, socks_port: int = DEFAULT_SOCKS_POR
     controller = None
     cycle_count = 0
     failures = 0
+    recent_subnets: List[str] = []
     try:
         controller = connect_to_tor(control_port, password=password)
         if not controller:
@@ -581,21 +747,34 @@ def continuous_ip_change(interval: int = 10, socks_port: int = DEFAULT_SOCKS_POR
         if first.startswith("Error"):
             print("[!] Cannot read Tor IP — aborting. Run --doctor.")
             return False
+        recent_subnets.append(ip_subnet_key(first, unique_prefix))
+        print("[+] BROWSER NOTE: Tor only rotates NEW connections. A refresh in the SAME")
+        print("    tab reuses its keep-alive connection and shows the OLD IP.")
+        print("    To see each new IP on whatismyip.com, open a FRESH tab/incognito window per check.")
+        if interval < NEWNYM_MIN_INTERVAL:
+            print("[!] Your interval (%ds) is below Tor's ~%ds NEWNYM limit — each cycle will"
+                  % (interval, NEWNYM_MIN_INTERVAL))
+            print("    pace itself to ~%ds. Use -i %d+ for one-signal-per-cycle."
+                  % (NEWNYM_MIN_INTERVAL, NEWNYM_MIN_INTERVAL))
+        print("[+] Uniqueness: each exit must differ at /%d from the last %d (retries=%d)."
+              % (unique_prefix, RECENT_SUBNET_MEMORY, unique_retries))
         print("[+] Press Ctrl+C to stop\n")
         while not _should_stop:
             cycle_count += 1
             print("\n--- Cycle %d ---" % cycle_count)
-            if renew_identity(controller):
-                new_ip = get_ip(socks_port, timeout=timeout)
-                print("[+] New IP: %s" % new_ip)
-                if new_ip.startswith("Error"):
-                    failures += 1
-                    print("[!] IP unreadable (%d/%d)." % (failures, MAX_CONSECUTIVE_FAILURES))
-                else:
-                    failures = 0
+            readable, new_ip, unique = rotate_until_unique(
+                controller, socks_port, timeout, recent_subnets,
+                unique_prefix, unique_retries)
+            if readable:
+                print("[+] New IP: %s%s  (fresh tab to see it in browser, not refresh)"
+                      % (new_ip, "" if unique else " [same subnet — Tor favored that operator]"))
+                failures = 0
+                recent_subnets.append(ip_subnet_key(new_ip, unique_prefix))
+                del recent_subnets[:-RECENT_SUBNET_MEMORY]
             else:
                 failures += 1
-                print("[-] Failed to renew identity (%d/%d)" % (failures, MAX_CONSECUTIVE_FAILURES))
+                print("[-] Failed to renew identity: %s (%d/%d)"
+                      % (new_ip, failures, MAX_CONSECUTIVE_FAILURES))
             if failures >= MAX_CONSECUTIVE_FAILURES:
                 print("[-] %d consecutive failures — Tor may be down. Stopping. Run --doctor."
                       % MAX_CONSECUTIVE_FAILURES)
@@ -1245,6 +1424,217 @@ def stop_tor() -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# System proxy — route BROWSER + all apps through Tor (so whatismyip changes)
+# ---------------------------------------------------------------------------
+# The script's own checks always use Tor's SOCKS port directly. But your
+# browser does NOT — until the OS (or browser) is told to proxy through Tor.
+# These helpers flip the OS-level SOCKS proxy to 127.0.0.1:<socks_port>:
+#   macOS   : networksetup per network service (Safari + Chrome follow this)
+#   Linux   : gsettings (GNOME) + env-var hints for other desktops
+#   Windows : HKCU Internet Settings ProxyEnable/ProxyServer (Chrome/Edge follow)
+# Firefox has its own proxy settings — set it to "Use system proxy" or manual
+# SOCKS5 127.0.0.1:9050 with "Proxy DNS when using SOCKS v5" ticked.
+
+def _macos_services() -> List[str]:
+    r = run_cmd(["networksetup", "-listallnetworkservices"], capture=True, timeout=30)
+    if r is None or r.returncode != 0:
+        return []
+    services: List[str] = []
+    for ln in (getattr(r, "stdout", "") or "").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("An asterisk"):
+            continue
+        if s.startswith("*"):  # disabled service — skip
+            continue
+        services.append(s)
+    return services
+
+
+def proxy_status(socks_port: int = DEFAULT_SOCKS_PORT) -> Tuple[bool, str]:
+    """Report whether the OS routes apps through Tor's SOCKS port.
+
+    Returns (through_tor, human-readable summary). Never raises.
+    """
+    os_name = get_os()
+    try:
+        if os_name == "macos":
+            if not shutil.which("networksetup"):
+                return False, "networksetup not found (not macOS?)"
+            on, off, details = [], [], []
+            for svc in _macos_services():
+                r = run_cmd(["networksetup", "-getsocksfirewallproxy", svc],
+                            capture=True, timeout=15)
+                out = (getattr(r, "stdout", "") or "") if r else ""
+                enabled = "Enabled: Yes" in out
+                # parse Server/Port lines
+                server, port = "", ""
+                for ln in out.splitlines():
+                    t = ln.strip()
+                    if t.startswith("Server:"):
+                        server = t.split(":", 1)[1].strip()
+                    elif t.startswith("Port:"):
+                        port = t.split(":", 1)[1].strip()
+                match = enabled and server == "127.0.0.1" and port == str(socks_port)
+                (on if match else off).append(svc)
+                details.append("%s: %s (%s:%s)" % (svc, "ON->Tor" if match else ("ON->other" if enabled else "off"), server or "-", port or "-"))
+            through = len(on) > 0
+            return through, "macOS SOCKS proxy: %s | %s" % (
+                ("ON for " + ", ".join(on)) if through else "OFF (browsers go direct)",
+                "; ".join(details))
+        if os_name == "linux":
+            if shutil.which("gsettings"):
+                r = run_cmd(["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                            capture=True, timeout=15)
+                mode = ((getattr(r, "stdout", "") or "").strip().strip("'")) if r else "?"
+                h = run_cmd(["gsettings", "get", "org.gnome.system.proxy.socks", "host"],
+                            capture=True, timeout=15)
+                p = run_cmd(["gsettings", "get", "org.gnome.system.proxy.socks", "port"],
+                            capture=True, timeout=15)
+                host = ((getattr(h, "stdout", "") or "").strip().strip("'")) if h else "?"
+                port = ((getattr(p, "stdout", "") or "").strip()) if p else "?"
+                through = (mode == "manual" and host == "127.0.0.1" and port == str(socks_port))
+                return through, "GNOME proxy mode=%s socks=%s:%s" % (mode, host, port)
+            return False, ("no gsettings (non-GNOME?). Set manually: "
+                           "export http_proxy=socks5h://127.0.0.1:%d https_proxy=socks5h://127.0.0.1:%d"
+                           % (socks_port, socks_port))
+        if os_name == "windows":
+            try:
+                import winreg as _wr
+                with _wr.OpenKey(_wr.HKEY_CURRENT_USER,
+                                 r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
+                    enabled, _ = _wr.QueryValueEx(k, "ProxyEnable")
+                    server, _ = _wr.QueryValueEx(k, "ProxyServer")
+                s = str(server or "")
+                through = bool(enabled) and ("127.0.0.1:%d" % socks_port) in s
+                return through, "Windows proxy: %s (%s)" % ("ON" if enabled else "OFF", s or "-")
+            except Exception as e:
+                return False, "Windows proxy unreadable: %s" % e
+    except Exception as e:
+        return False, "proxy status check failed: %s" % e
+    return False, "unsupported OS for proxy status: %s" % os_name
+
+
+def proxy_on(socks_port: int = DEFAULT_SOCKS_PORT,
+             service: Optional[str] = None) -> bool:
+    """Route OS/browser traffic through Tor SOCKS. Returns True on success."""
+    if not isinstance(socks_port, int) or isinstance(socks_port, bool) or not 1 <= socks_port <= 65535:
+        print("[-] Invalid socks port: %r (must be 1-65535)" % (socks_port,))
+        return False
+    if not is_port_in_use(socks_port):
+        print("[-] Tor SOCKS port %d is CLOSED — start Tor first (--setup --start)." % socks_port)
+        return False
+    os_name = get_os()
+    if os_name == "macos":
+        if not shutil.which("networksetup"):
+            print("[-] networksetup not found.")
+            return False
+        targets = [service] if service else _macos_services()
+        if not targets:
+            print("[-] No network services found.")
+            return False
+        all_ok = True
+        for svc in targets:
+            r1 = run_cmd(["networksetup", "-setsocksfirewallproxy", svc,
+                          "127.0.0.1", str(socks_port)], timeout=30)
+            r2 = run_cmd(["networksetup", "-setsocksfirewallproxystate", svc, "on"], timeout=30)
+            ok_svc = (r1 is not None and r1.returncode == 0 and
+                      r2 is not None and r2.returncode == 0)
+            print("[%s] SOCKS proxy -> 127.0.0.1:%d on '%s'"
+                  % ("+" if ok_svc else "-", socks_port, svc))
+            all_ok = all_ok and ok_svc
+        if all_ok:
+            print("[+] Browser-wide Tor proxy ON. Open https://www.whatismyip.com in a FRESH tab.")
+            print("    Each rotation needs a FRESH tab/incognito window — plain refresh reuses the")
+            print("    tab's old connection and keeps showing the old IP (Tor only rotates new connections).")
+            print("    Rotate while browsing: run `python3 torIPChangerScript.py --continuous -i 15` in another terminal.")
+            print("    [!] Chrome/Safari can leak your real IP via WebRTC STUN — disable WebRTC or use Tor Browser for strong anonymity.")
+        return all_ok
+    if os_name == "linux":
+        if shutil.which("gsettings"):
+            # gsettings values must not be extra-quoted when passed as argv
+            fixed = [
+                ["gsettings", "set", "org.gnome.system.proxy", "mode", "manual"],
+                ["gsettings", "set", "org.gnome.system.proxy.socks", "host", "127.0.0.1"],
+                ["gsettings", "set", "org.gnome.system.proxy.socks", "port", str(socks_port)],
+            ]
+            all_ok = True
+            for cmd in fixed:
+                r = run_cmd(cmd, timeout=30)
+                all_ok = all_ok and (r is not None and r.returncode == 0)
+            print("[+] GNOME SOCKS proxy ON (127.0.0.1:%d)." % socks_port if all_ok
+                  else "[-] gsettings proxy setup failed.")
+            print("    Terminal apps also need: export http_proxy=socks5h://127.0.0.1:%d https_proxy=socks5h://127.0.0.1:%d"
+                  % (socks_port, socks_port))
+            return all_ok
+        print("[-] No gsettings (non-GNOME/KDE/server?). Set proxy manually:")
+        print("    Chrome: --proxy-server='socks5://127.0.0.1:%d'" % socks_port)
+        print("    Firefox: Settings -> Network -> Manual SOCKS5 127.0.0.1:%d + Proxy DNS" % socks_port)
+        print("    Shell: export http_proxy=socks5h://127.0.0.1:%d https_proxy=socks5h://127.0.0.1:%d"
+              % (socks_port, socks_port))
+        return False
+    if os_name == "windows":
+        try:
+            import winreg as _wr
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                             0, _wr.KEY_SET_VALUE) as k:
+                _wr.SetValueEx(k, "ProxyEnable", 0, _wr.REG_DWORD, 1)
+                _wr.SetValueEx(k, "ProxyServer", 0, _wr.REG_SZ,
+                               "socks=127.0.0.1:%d" % socks_port)
+                _wr.SetValueEx(k, "ProxyOverride", 0, _wr.REG_SZ, "<local>")
+            print("[+] Windows system proxy ON (socks=127.0.0.1:%d). Chrome/Edge follow it." % socks_port)
+            print("    Firefox: Settings -> Network -> 'Use system proxy' or manual SOCKS5 + Proxy DNS.")
+            return True
+        except Exception as e:
+            print("[-] Could not set Windows proxy: %s" % e)
+            return False
+    print("[-] Unsupported OS for --proxy-on: %s" % os_name)
+    return False
+
+
+def proxy_off(service: Optional[str] = None) -> bool:
+    """Restore direct connection (disable OS SOCKS proxy). Never fails loudly."""
+    os_name = get_os()
+    if os_name == "macos":
+        if not shutil.which("networksetup"):
+            print("[-] networksetup not found.")
+            return False
+        targets = [service] if service else _macos_services()
+        all_ok = True
+        for svc in targets:
+            r = run_cmd(["networksetup", "-setsocksfirewallproxystate", svc, "off"], timeout=30)
+            ok_svc = r is not None and r.returncode == 0
+            print("[%s] SOCKS proxy off on '%s'" % ("+" if ok_svc else "-", svc))
+            all_ok = all_ok and ok_svc
+        if all_ok:
+            print("[+] Browser traffic is direct again. Verify: https://www.whatismyip.com shows your real IP.")
+        return all_ok
+    if os_name == "linux":
+        if shutil.which("gsettings"):
+            r = run_cmd(["gsettings", "set", "org.gnome.system.proxy", "mode", "none"], timeout=30)
+            ok = r is not None and r.returncode == 0
+            print("[+] GNOME proxy off (direct)." if ok else "[-] gsettings proxy-off failed.")
+            print("    Also unset: unset http_proxy https_proxy")
+            return ok
+        print("[+] Nothing system-wide to undo (non-GNOME). Unset env: unset http_proxy https_proxy")
+        return True
+    if os_name == "windows":
+        try:
+            import winreg as _wr
+            with _wr.OpenKey(_wr.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                             0, _wr.KEY_SET_VALUE) as k:
+                _wr.SetValueEx(k, "ProxyEnable", 0, _wr.REG_DWORD, 0)
+            print("[+] Windows system proxy OFF (direct).")
+            return True
+        except Exception as e:
+            print("[-] Could not disable Windows proxy: %s" % e)
+            return False
+    print("[-] Unsupported OS for --proxy-off: %s" % os_name)
+    return False
+
+
 def configure_tor(socks_port: int, control_port: int, torrc_override: Optional[str]) -> bool:
     ok, msg = validate_ports(socks_port, control_port)
     if not ok:
@@ -1337,6 +1727,13 @@ def doctor(socks_port: int, control_port: int, torrc_override: Optional[str],
         else:
             print("Tor SOCKS IP  : (skipped — Tor not running)")
     print("Direct IP     : %s" % get_direct_ip(timeout=min(timeout, 10)))
+    try:
+        proxied, summary = proxy_status(socks_port)
+        print("System proxy  : %s" % summary)
+        if not proxied:
+            print("    Browsers go DIRECT until you run --proxy-on (then whatismyip.com shows Tor IP).")
+    except Exception as e:
+        print("System proxy  : (check failed: %s)" % e)
     print()
     if not tor_bin:
         print("Fix: python3 torIPChangerScript.py --install --setup")
@@ -1368,8 +1765,15 @@ Setup / maintenance (run these first):
 
 Daily use:
   python3 torIPChangerScript.py --single
-  python3 torIPChangerScript.py --continuous -i 5
+  python3 torIPChangerScript.py --single --unique-prefix 16 --unique-retries 5   # very different exits
+  python3 torIPChangerScript.py --continuous -i 15
   python3 torIPChangerScript.py --check-ip
+
+Browser-wide Tor (so whatismyip.com changes on refresh):
+  python3 torIPChangerScript.py --proxy-on                # route OS+browsers via Tor SOCKS
+  python3 torIPChangerScript.py --continuous -i 15        # in another terminal: rotate while browsing
+  python3 torIPChangerScript.py --proxy-off               # back to direct
+  python3 torIPChangerScript.py --proxy-status            # check browser routing
 
 Linux (apt + /etc/tor/torrc need root):
   sudo python3 torIPChangerScript.py --install --setup --single
@@ -1397,6 +1801,14 @@ Windows (Admin terminal for winget/choco):
     parser.add_argument("--stop", action="store_true", help="Stop Tor")
     parser.add_argument("--doctor", "--status", dest="doctor", action="store_true",
                         help="Show diagnostics (OS, tor, torrc, ports, IPs)")
+    parser.add_argument("--proxy-on", action="store_true",
+                        help="Route OS + browsers through Tor SOCKS (whatismyip.com shows Tor IP)")
+    parser.add_argument("--proxy-off", action="store_true",
+                        help="Restore direct connection (disable OS SOCKS proxy)")
+    parser.add_argument("--proxy-status", action="store_true",
+                        help="Show whether browsers route through Tor or direct")
+    parser.add_argument("--proxy-service", default=None, metavar="NAME",
+                        help="macOS network service to proxy (default: all enabled, e.g. --proxy-service Wi-Fi)")
 
     # Modes
     mode = parser.add_mutually_exclusive_group()
@@ -1417,10 +1829,20 @@ Windows (Admin terminal for winget/choco):
                         help="ControlPort password (only if HashedControlPassword is set; default: cookie/none)")
     parser.add_argument("--timeout", type=int, default=DEFAULT_IP_TIMEOUT, metavar="SECONDS",
                         help="Timeout for Tor IP checks (default: %d)" % DEFAULT_IP_TIMEOUT)
+    parser.add_argument("--no-color", action="store_true",
+                        help="Disable colored output (also auto-off when piped or NO_COLOR is set)")
+    parser.add_argument("--unique-prefix", type=int, default=DEFAULT_UNIQUE_PREFIX, metavar="BITS",
+                        help="Exit must differ at this subnet: 32=exact IP, 24/16/8=stricter (default: 32)")
+    parser.add_argument("--unique-retries", type=int, default=DEFAULT_UNIQUE_RETRIES, metavar="N",
+                        help="Extra rotations if exit repeats a recent subnet, 0-10 (default: 2)")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    if len(raw) == 0:
+        parse_arguments(["--help"])  # prints help to stdout, raises SystemExit(0)
+        return EXIT_OK  # unreachable; argparse exits first
     args = parse_arguments(argv)
     print("Tor IP Changer Script v%s" % SCRIPT_VERSION)
     print("=" * 40)
@@ -1440,6 +1862,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not ok:
             print("[-] Error: %s" % msg)
             return EXIT_USAGE
+    ok, msg = validate_unique_flags(args.unique_prefix, args.unique_retries)
+    if not ok:
+        print("[-] Error: %s" % msg)
+        return EXIT_USAGE
 
     did_maintenance = False
     overall_ok = True
@@ -1477,8 +1903,38 @@ def main(argv: Optional[List[str]] = None) -> int:
             overall_ok = False
         print()
         # --stop alone means stop; don't fall through to single-change
-        if not (args.single or args.continuous or args.check_ip or args.doctor):
+        if not (args.single or args.continuous or args.check_ip or args.doctor
+                or args.proxy_on or args.proxy_off or args.proxy_status):
             return EXIT_OK if overall_ok else EXIT_ERR
+
+    if args.proxy_status:
+        proxied, summary = proxy_status(args.socks_port)
+        print("[*] %s" % summary)
+        if proxied:
+            print("[+] Browsers route through Tor. whatismyip.com shows the Tor exit IP.")
+        else:
+            print("[!] Browsers go DIRECT. Run --proxy-on to route them through Tor.")
+        return EXIT_OK if proxied else EXIT_ERR
+
+    if args.proxy_off:
+        did_maintenance = True
+        if not proxy_off(service=args.proxy_service):
+            overall_ok = False
+        print()
+        if not (args.single or args.continuous or args.check_ip or args.doctor or args.proxy_on):
+            return EXIT_OK if overall_ok else EXIT_ERR
+
+    if args.proxy_on:
+        did_maintenance = True
+        if not proxy_on(args.socks_port, service=args.proxy_service):
+            overall_ok = False
+        else:
+            try:
+                proxied, summary = proxy_status(args.socks_port)
+                print("[*] Verify: %s" % summary)
+            except Exception:
+                pass
+        print()
 
     if args.doctor:
         return doctor(args.socks_port, args.control_port, args.torrc_path, timeout=timeout)
@@ -1491,7 +1947,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.continuous:
         print("[*] Continuous mode selected with %d second intervals" % args.interval)
         ok_run = continuous_ip_change(args.interval, args.socks_port, args.control_port,
-                                      password=args.control_password, timeout=timeout)
+                                      password=args.control_password, timeout=timeout,
+                                      unique_prefix=args.unique_prefix,
+                                      unique_retries=args.unique_retries)
         return EXIT_OK if ok_run else EXIT_ERR
 
     # --single explicitly, OR legacy default: bare --setup/--break rotates once
@@ -1503,23 +1961,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         and not args.update
         and not args.download_tor
         and not args.tor_download_url
+        and not args.proxy_on
+        and not args.proxy_off
+        and not args.proxy_status
     )
     if args.single or legacy_setup_only:
         ok_run = single_ip_change(args.socks_port, args.control_port,
-                                  password=args.control_password, timeout=timeout)
+                                  password=args.control_password, timeout=timeout,
+                                  unique_prefix=args.unique_prefix,
+                                  unique_retries=args.unique_retries)
         return EXIT_OK if ok_run else EXIT_ERR
 
     if did_maintenance:
-        # e.g. `--install` / `--update` alone: maintenance done, don't rotate.
-        print("[+] Done. Next: --single  |  --continuous -i 5  |  --check-ip  |  --doctor")
+        # e.g. `--install` / `--update` / `--proxy-on` alone: maintenance done, don't rotate.
+        print("[+] Done. Next: --single  |  --continuous -i 15  |  --check-ip  |  --doctor")
+        print("    Browser-wide: --proxy-on, then open https://www.whatismyip.com (hard-refresh to see new IP)")
         return EXIT_OK if overall_ok else EXIT_ERR
 
-    # No flags at all -> single (backward compatible default)
-    if len(sys.argv) == 1:
-        print("[*] No arguments given. Defaulting to single IP change.")
-        print("    Tip: --install --setup (first run) | --doctor (diagnose) | --help (all options)\n")
+    # Any other flag combo without an explicit mode defaults to one rotation
+    # (e.g. --torrc-path alone). Bare invocation never reaches here — it shows --help.
     ok_run = single_ip_change(args.socks_port, args.control_port,
-                              password=args.control_password, timeout=timeout)
+                              password=args.control_password, timeout=timeout,
+                              unique_prefix=args.unique_prefix,
+                              unique_retries=args.unique_retries)
     return EXIT_OK if ok_run else EXIT_ERR
 
 
