@@ -1,2 +1,19 @@
-Requests==2.32.5
-stem==1.8.2
+# Tor IP Changer — Python dependencies (cross-platform: Linux / macOS / Windows)
+# Install with:  python3 -m pip install -r requirements.txt
+# On Homebrew / PEP 668 systems add:  --break-system-packages
+# Full bootstrap: python3 torIPChangerScript.py --install --setup
+#
+# NOTE: the Tor *binary* itself is NOT a pip package.
+# The script installs it via OS package manager:
+#   Linux: apt/dnf/pacman/zypper/apk | macOS: brew install tor | Windows: winget/choco/scoop
+# Use: python3 torIPChangerScript.py --download-tor
+
+# SOCKS-capable HTTP client (used for IP check via Tor SOCKS proxy).
+# Flexible lower bounds (not == pins) to avoid downgrading your env
+# (== pins previously broke opentelemetry/semgrep/etc. via dependency conflicts).
+requests>=2.31
+# Tor controller library (NEWNYM signals via ControlPort).
+stem>=1.8.2
+# SOCKS transport for requests (required for socks5h://127.0.0.1:9050).
+# (requests[socks] pulls this in, but listing it explicitly is more robust.)
+PySocks>=1.7.1
